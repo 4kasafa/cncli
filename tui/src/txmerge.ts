@@ -1,9 +1,8 @@
 import type { TxRow, Fill } from "./store.js";
-import { padU } from "./fmt.js";
+import { padU, positiveInt } from "./fmt.js";
 
 export function numUrut(r: Partial<TxRow> | null | undefined): number {
-  const n = parseInt(String((r && r.no_urut) || ""), 10);
-  return isNaN(n) || n <= 0 ? 0 : n;
+  return positiveInt(r?.no_urut);
 }
 
 export function dayOf(r: Partial<TxRow> | null | undefined): string {
@@ -78,74 +77,40 @@ export function fillRow(f: Fill, pcId: string, pcName: string): TxRow {
   };
 }
 
-function chain(rows: TxRow[], fills: Record<string, Fill>, pcId: string, pcName: string): MergedItem[] {
-  const asc = rows.slice().sort((a, b) => (parseInt(String(a.server_id), 10) || 0) - (parseInt(String(b.server_id), 10) || 0));
-  const out: MergedItem[] = [];
-  const seen: Record<string, boolean> = {};
-  let prevDay: string | null = null;
-  let prevN = 0;
-  const dayW: Record<string, number> = {};
-  const tx = (r: TxRow, sortKey: string, seq: number): MergedTx => ({ t: "tx", r, pc_id: pcId, pc_name: pcName, sortKey, seq });
-  for (const r of asc) {
-    const d = dayOf(r);
+export function buildItems(rows: TxRow[], fills: Record<string, Fill> | null | undefined): MergedItem[] {
+  fills = fills || {};
+  const all: MergedItem[] = [];
+  const numbered: { n: number; w: number; sortKey: string }[] = [];
+  for (const r of rows || []) {
     const n = numUrut(r);
-    const ts = String((r && r.created_at) || "");
-    if (!n) {
-      out.push(tx(r, ts || d, 0));
-      prevDay = null;
-      prevN = 0;
-      continue;
-    }
-    const dw = String((r && r.no_urut) || "").replace(/[^0-9]/g, "").length;
-    dayW[d] = Math.max(dayW[d] || 0, dw);
-    if (seen[d + "|" + n]) {
-      out.push(tx(r, ts || d, n));
-      continue;
-    }
-    seen[d + "|" + n] = true;
-    if (d === prevDay && n > prevN + 1) {
-      const w = Math.max(dayW[d] || 0, String(prevN).length, String(n).length, 4);
+    const sortKey = String(r.created_at || "") || dayOf(r);
+    const pc_id = String(r.pc_id || "");
+    const pc_name = String(r.pc_name || pc_id);
+    all.push({ t: "tx", r, pc_id, pc_name, sortKey, seq: n });
+    if (n) numbered.push({ n, w: String(r.no_urut).trim().length, sortKey });
+  }
+  numbered.sort((a, b) => a.n - b.n);
+  let prevN = 0;
+  let prevW = 0;
+  for (const { n, w, sortKey } of numbered) {
+    if (prevN && n > prevN + 1) {
+      const width = Math.max(prevW, w, 4);
       for (let m = prevN + 1; m < n; m++) {
-        const fk = fkey(pcId, d, m);
-        if (fills[fk]) {
-          out.push({ t: "tx", r: fillRow(fills[fk], pcId, pcName), fill: fk, w, pc_id: pcId, pc_name: pcName, sortKey: ts || d, seq: m });
+        const fk = fkey("", "", m);
+        const fill = fills[fk];
+        if (fill) {
+          all.push({ t: "tx", r: fillRow(fill, "", ""), fill: fk, w: width, pc_id: "", pc_name: "", sortKey, seq: m });
         } else {
-          out.push({ t: "hilang", day: d, n: m, w, hkey: fk, pc_id: pcId, pc_name: pcName, sortKey: ts || d, seq: m });
+          all.push({ t: "hilang", day: "", n: m, w: width, hkey: fk, pc_id: "", pc_name: "", sortKey, seq: m });
         }
       }
     }
-    prevDay = d;
+    prevW = n === prevN ? Math.max(prevW, w) : w;
     prevN = n;
-    out.push(tx(r, ts || d, n));
   }
-  return out;
-}
-
-export function buildItems(rows: TxRow[], fills: Record<string, Fill> | null | undefined): MergedItem[] {
-  fills = fills || {};
-  rows = rows || [];
-  const groups: Record<string, TxRow[]> = {};
-  const names: Record<string, string> = {};
-  const order: string[] = [];
-  for (const r of rows) {
-    const c = String(r.pc_id || "");
-    if (!groups[c]) {
-      groups[c] = [];
-      order.push(c);
-      names[c] = r.pc_name || c;
-    }
-    groups[c].push(r);
-  }
-  const all: MergedItem[] = [];
-  for (const k of order) {
-    const items = chain(groups[k], fills, k, names[k]);
-    for (const it of items) all.push(it);
-  }
-  const sInt = (v: unknown) => parseInt(String(v), 10) || 0;
   all.sort((a, b) => {
     const c = String(b.sortKey || "").localeCompare(String(a.sortKey || ""));
-    if (c !== 0) return c;
-    return sInt(b.seq) - sInt(a.seq);
+    return c || b.seq - a.seq;
   });
   return all;
 }

@@ -385,11 +385,8 @@ export function LiveView({ onBack }: { onBack: () => void }) {
     const key = s.editingFill || s.editingTid;
     if (!key) return;
     if (s.editingFill) {
-      const parts = s.editingFill.split("|");
-      const fn = parseInt(parts.pop() || "", 10);
-      const fday = parts.pop() || "";
-      const fcomp = parts.join("|");
-      const f = await Store.upsertFill(s.sessionId, fcomp, fday, fn, ct, cn);
+      const fn = parseInt(s.editingFill.split("|").pop() || "", 10);
+      const f = await Store.upsertFill(s.sessionId, "", "", fn, ct, cn);
       if (!f) {
         say("fill is not valid.", "bad");
         rerender();

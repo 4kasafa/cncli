@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { GasItem } from "./conflict.js";
+import { positiveInt } from "./fmt.js";
 
 export interface Pc {
   comp_id: string;
@@ -96,15 +97,16 @@ function readJson<T>(name: string, fb: T): T {
   }
 }
 
-function writeJson(name: string, v: unknown): void {
+function writeJson(name: string, v: unknown): boolean {
   try {
     fs.mkdirSync(baseDir(), { recursive: true });
     const p = filePath(name);
     const tmp = p + ".tmp";
     fs.writeFileSync(tmp, JSON.stringify(v));
     fs.renameSync(tmp, p);
+    return true;
   } catch {
-    /* ponytail: write failure = old state kept; no retry queue */
+    return false;
   }
 }
 
@@ -282,10 +284,12 @@ export async function upsertTx(sessionId: string, compId: string, rows: TxRow[])
   const all = txAll();
   const key = bKey(sessionId, compId);
   let cur = all[key] || [];
-  const fillsHere = fillsAll()[key] || {};
+  const realNumbers = new Set<number>();
   const seenId: Record<string, boolean> = {};
   const seenNo: Record<string, boolean> = {};
   for (const r of cur) {
+    const n = positiveInt(r.no_urut);
+    if (n) realNumbers.add(n);
     seenId[r.server_id] = true;
     if (r.no_transaksi) seenNo[r.no_transaksi] = true;
   }
@@ -293,17 +297,13 @@ export async function upsertTx(sessionId: string, compId: string, rows: TxRow[])
   let maxId = 0;
   const ids: string[] = [];
   for (const r of cur) maxId = Math.max(maxId, toInt(r.server_id));
-  const rowNumUrut = (r: TxRow) => {
-    const n = parseInt(String(r.no_urut || ""), 10);
-    return isNaN(n) || n <= 0 ? 0 : n;
-  };
-  const rowDay = (r: TxRow) => String(r.created_at || "").slice(0, 10) || "??";
   for (const r of rows || []) {
     const sid = toInt(r.server_id);
     if (sid > maxId) maxId = sid;
     if (seenId[sid]) continue;
     if (r.no_transaksi && seenNo[r.no_transaksi]) continue;
-    if (rowNumUrut(r) && fillsHere[fillKey(compId, rowDay(r), rowNumUrut(r))]) continue;
+    const n = positiveInt(r.no_urut);
+    if (n) realNumbers.add(n);
     seenId[sid] = true;
     if (r.no_transaksi) seenNo[r.no_transaksi] = true;
     cur.push(r);
@@ -313,7 +313,20 @@ export async function upsertTx(sessionId: string, compId: string, rows: TxRow[])
   cur.sort((a, b) => toInt(a.server_id) - toInt(b.server_id));
   if (cur.length > CAP_PER_PC) cur = cur.slice(cur.length - CAP_PER_PC);
   all[key] = cur;
-  writeJson("tx.json", all);
+  if (!writeJson("tx.json", all)) throw new Error("Failed to save transactions");
+  if (realNumbers.size) {
+    const fills = fillsAll();
+    let changed = false;
+    for (const k of Object.keys(fills)) {
+      if (!k.startsWith(sessionId + "|")) continue;
+      for (const f of Object.keys(fills[k] || {})) {
+        if (!realNumbers.has(positiveInt(fills[k][f]?.n))) continue;
+        delete fills[k][f];
+        changed = true;
+      }
+    }
+    if (changed && !writeJson("fills.json", fills)) throw new Error("Failed to remove replaced fills");
+  }
 
   const sess = await getSession(sessionId);
   const lastSeen = maxId > 0 ? maxId : await getLastSeen(sessionId, compId);
@@ -380,16 +393,22 @@ export async function getFills(sessionId: string): Promise<Record<string, Fill>>
   const names: Record<string, string> = {};
   for (const p of sess?.pcs || []) names[p.comp_id] = p.name || p.comp_id;
   const pre = sessionId + "|";
-  for (const k of Object.keys(all)) {
+  const real = new Set<number>();
+  for (const [k, rows] of Object.entries(txAll())) {
+    if (k.startsWith(pre)) for (const r of rows) real.add(positiveInt(r.no_urut));
+  }
+  // Sorted bucket/key order breaks timestamp ties in favor of the session bucket, then lexical order.
+  for (const k of Object.keys(all).sort()) {
     if (!k.startsWith(pre)) continue;
     const cid = k.slice(pre.length);
     const bag = all[k] || {};
-    for (const f of Object.keys(bag)) {
-      const v = bag[f] || ({} as Fill);
-      v.pc_id = cid;
-      v.pc_name = names[cid] || cid;
-      v.tid = "fill:" + f;
-      out[f] = v;
+    for (const f of Object.keys(bag).sort()) {
+      const v = bag[f];
+      const n = positiveInt(v?.n);
+      if (!n || real.has(n)) continue;
+      const fk = fillKey("", "", n);
+      if (out[fk] && (Date.parse(out[fk].filled_at) || 0) >= (Date.parse(v.filled_at) || 0)) continue;
+      out[fk] = { ...v, n, pc_id: cid, pc_name: names[cid] || cid, tid: "fill:" + fk };
     }
   }
   return out;
@@ -398,8 +417,11 @@ export async function getFills(sessionId: string): Promise<Record<string, Fill>>
 export async function upsertFill(sessionId: string, compId: string, day: string, n: number, tunai: unknown, nontunai: unknown): Promise<Fill | null> {
   const t = toInt(tunai);
   const nt = toInt(nontunai);
-  const nn = parseInt(String(n), 10);
-  if (!(nn > 0) || !day || t < 0 || nt < 0) return null;
+  const nn = positiveInt(n);
+  if (!nn || t < 0 || nt < 0) return null;
+  for (const [k, rows] of Object.entries(txAll())) {
+    if (k.startsWith(sessionId + "|") && rows.some((r) => positiveInt(r.no_urut) === nn)) return null;
+  }
   const all = fillsAll();
   const key = bKey(sessionId, compId);
   const cur = all[key] || {};
@@ -416,7 +438,7 @@ export async function upsertFill(sessionId: string, compId: string, day: string,
     filled_at: nowIso(),
   };
   all[key] = cur;
-  writeJson("fills.json", all);
+  if (!writeJson("fills.json", all)) return null;
   return cur[fk];
 }
 

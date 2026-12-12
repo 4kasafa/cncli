@@ -24,8 +24,8 @@ test("gap chain: baris HILANG + fill manual duduk tepat di bawah tx penggantinya
     row(3, "5", "2026-07-10T08:20:00"),
   ];
   const fills = {
-    "c1|2026-07-10|3": {
-      day: "2026-07-10",
+    "||3": {
+      day: "",
       n: 3,
       tunai: 500,
       nontunai: 0,
@@ -77,8 +77,8 @@ test("noUrutText: leading zero tetap, gap dan fill ikut lebar", () => {
   assert.deepEqual(hilang, ["001520", "001521"]);
 
   const fills = {
-    "c1|2026-07-10|1520": {
-      day: "2026-07-10",
+    "||1520": {
+      day: "",
       n: 1520,
       tunai: 500,
       nontunai: 0,
@@ -100,7 +100,7 @@ test("noUrutText: no_urut kosong tampil dash", () => {
   assert.equal(noUrutText(items[0]), "-");
 });
 
-test("rantai gap dihitung per PC, duplikat no_urut tidak dihitung ulang", () => {
+test("sequence is shared across PCs and duplicate real numbers remain visible", () => {
   const rows = [
     row(1, "1", "2026-07-10T08:00:00", { pc_id: "a", pc_name: "A" }),
     row(1, "1", "2026-07-10T08:00:00", { pc_id: "b", pc_name: "B" }),
@@ -108,9 +108,52 @@ test("rantai gap dihitung per PC, duplikat no_urut tidak dihitung ulang", () => 
     row(2, "2", "2026-07-10T08:12:00", { pc_id: "b", pc_name: "B" }),
   ];
   const items = buildItems(rows as never[], {});
-  const hilangA = items.filter((i) => i.t === "hilang" && i.pc_id === "a");
-  const hilangB = items.filter((i) => i.t === "hilang" && i.pc_id === "b");
-  assert.equal(hilangA.length, 1);
-  assert.equal(hilangA[0].t === "hilang" ? hilangA[0].n : 0, 2);
-  assert.equal(hilangB.length, 0);
+  assert.equal(items.filter((i) => i.t === "hilang").length, 0);
+  assert.equal(items.filter((i) => i.t === "tx").length, 4);
+});
+
+test("cross-PC, cross-date gaps and fills disappear when the real number arrives", () => {
+  const rows = [
+    row(1, "0023", "2026-07-10T08:00:00", { pc_id: "c1", pc_name: "PC 1" }),
+    row(1, "0025", "2026-07-11T08:00:00", { pc_id: "c2", pc_name: "PC 2" }),
+  ];
+  const items = buildItems(rows as never[], {});
+  const gaps = items.filter((i) => i.t === "hilang");
+  assert.equal(gaps.length, 1);
+  assert.equal(noUrutText(gaps[0]), "0024");
+  assert.deepEqual(gaps[0], {
+    t: "hilang", day: "", n: 24, w: 4, hkey: "||24", pc_id: "", pc_name: "",
+    sortKey: "2026-07-11T08:00:00", seq: 24,
+  });
+  assert.deepEqual(items.map((i) => i.seq), [25, 24, 23]);
+
+  const fills = { "||24": { day: "", n: 24, tunai: 300, nontunai: 200, total: 500, kategori: "Split", edited: 1, manual: 1, filled_at: "2026-07-11T09:00:00" } };
+  const filled = buildItems(rows as never[], fills as never);
+  assert.equal(filled.filter((i) => i.t === "hilang").length, 0);
+  const manual = filled.filter((i) => i.t === "tx" && i.fill);
+  assert.equal(manual.length, 1);
+  assert.equal(manual[0].t === "tx" && manual[0].r.total, 500);
+  assert.equal(noUrutText(manual[0]), "0024");
+
+  const arrived = row(2, "0024", "2026-07-12T08:00:00", { pc_id: "c2", pc_name: "PC 2" });
+  const resolved = buildItems([...rows, arrived] as never[], fills as never);
+  assert.equal(resolved.filter((i) => i.t === "hilang" || (i.t === "tx" && i.fill)).length, 0);
+  assert.deepEqual(resolved.filter((i) => i.t === "tx").map((i) => [i.r.no_urut, i.pc_id, i.pc_name]).sort(), [
+    ["0023", "c1", "PC 1"], ["0024", "c2", "PC 2"], ["0025", "c2", "PC 2"],
+  ]);
+});
+
+test("blank and invalid numbers remain visible without changing gaps", () => {
+  const rows = [
+    row(1, "0023", "2026-07-10T08:00:00"),
+    row(2, "0025", "2026-07-11T08:00:00"),
+    row(3, "", "2026-07-11T09:00:00"),
+    row(4, "24x", "2026-07-11T09:01:00"),
+    row(5, "0", "2026-07-11T09:02:00"),
+    row(6, "-24", "2026-07-11T09:03:00"),
+    row(7, "24.0", "2026-07-11T09:04:00"),
+  ];
+  const items = buildItems(rows as never[], {});
+  assert.deepEqual(items.filter((i) => i.t === "hilang").map(noUrutText), ["0024"]);
+  assert.equal(items.filter((i) => i.t === "tx").length, rows.length);
 });

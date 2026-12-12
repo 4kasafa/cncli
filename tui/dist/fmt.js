@@ -2,6 +2,13 @@ export function toInt(v) {
     const n = parseInt(String(v == null ? "" : v), 10);
     return isNaN(n) ? 0 : n;
 }
+export function positiveInt(v) {
+    const s = String(v == null ? "" : v).trim();
+    if (!/^\d+$/.test(s))
+        return 0;
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
 export function rupiah(v) {
     const n = toInt(v);
     const f = String(Math.abs(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
