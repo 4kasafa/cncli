@@ -1,8 +1,14 @@
 """cncli entry point. Bare `cncli` on a TTY opens the interactive menu."""
 
 import argparse
+from contextlib import closing
+import datetime
 import getpass
+import json
 import os
+from pathlib import Path
+import re
+import sqlite3
 import sys
 import time
 
@@ -108,24 +114,65 @@ def cmd_menu(args):
     return tui.main()
 
 
+def record_session_opened(conn, sid):
+    from cncli import store
+    store.append_session_event(conn, sid, "session_opened", {
+        "pcs": [{"pc_id": "pc", "pc_name": "pc"}]})
+
+
+def _pc_failure(result):
+    status = result.get("status") or None
+    if status:
+        category, error = "http", "HTTP %d" % status
+    elif result.get("category") == "timeout":
+        category, error = "timeout", "timeout"
+    elif result.get("category") == "unhealthy":
+        category, error = "unhealthy", "PC reports unhealthy"
+    else:
+        category, error = "connection", "connection failed"
+    return {"pc_id": "pc", "status": status, "category": category, "error": error}
+
+
+def _amounts(row):
+    return {key: row[key] for key in ("tunai", "nontunai", "total")}
+
+
 def _drain(conn, sid, base):
     from cncli import lan, store
+    try:
+        failed = store.latest_session_pc_event(conn, sid, "pc") == "pc_failed"
+    except (sqlite3.Error, ValueError):
+        print("warning: could not read PC activity log", file=sys.stderr)
+        failed = None  # Continue polling; episode state is unknown.
     for _ in range(200):
         last = store.get_last_seen(conn, sid)
         r = lan.fetch_tx(base, last, 50)
         if not r["ok"]:
             store.patch_session(conn, sid, {"complete": 0})
+            if failed is False:
+                store.append_session_event(conn, sid, "pc_failed", _pc_failure(r))
             return False, r["error"]
-        if r["rows"]:
-            store.upsert_tx(conn, sid, r["rows"])
-        if len(r["rows"]) < 50:
+        if failed and store.append_session_event(conn, sid, "pc_recovered", {"pc_id": "pc"}):
+            failed = False
+        rows = r["rows"]
+        if rows:
+            up = store.upsert_tx(conn, sid, rows)
+            if up["ids"]:
+                store.append_session_event(conn, sid, "transactions_added", {
+                    "pc_id": "pc",
+                    "transactions": [
+                        {"server_id": server_id, "sequence": rows[i]["no_urut"],
+                         **_amounts(rows[i])}
+                        for server_id, i in zip(up["ids"], up["inserted_indexes"])
+                    ],
+                })
+        if len(rows) < 50:
             return True, ""
     return True, ""
 
 
 def open_and_watch(conn, sid, base, interval=2):
     """Drain then poll a session. Ctrl+C stops watch, session stays open."""
-    from cncli import lan, store
     ok, err = _drain(conn, sid, base)
     if not ok:
         print("drain incomplete: %s" % err)
@@ -249,11 +296,90 @@ def _ses_mark(s):
     return "[%s%s]" % (mark, flag)
 
 
+def _tui_session_dir(sid):
+    if not re.fullmatch(r"s_[0-9]+_[0-9]+", sid):
+        return None
+    base = Path(os.environ.get("CNCLI_TUI_DIR") or Path.home() / ".cncli" / "tui")
+    try:
+        sessions = json.loads((base / "sessions.json").read_text(encoding="utf-8"))
+        if not isinstance(sessions, list):
+            raise ValueError("expected a session list")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        print("warning: could not read TUI sessions", file=sys.stderr)
+        return None
+    if any(isinstance(s, dict) and s.get("id") == sid for s in sessions):
+        return base
+    return None
+
+
+def _reject_json_constant(value):
+    raise ValueError("invalid JSON constant: " + value)
+
+
+def _read_tui_session_log(path, sid):
+    events, warning = [], False
+    try:
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line.decode("utf-8"), parse_constant=_reject_json_constant)
+                except (ValueError, RecursionError):
+                    warning = True
+                    continue
+                if (isinstance(row, dict) and row.keys() == {"session_id", "at", "event", "details"}
+                        and row["session_id"] == sid and isinstance(row["at"], str)
+                        and isinstance(row["event"], str) and isinstance(row["details"], dict)):
+                    events.append(row)
+                else:
+                    warning = True
+    except FileNotFoundError:
+        return events
+    except OSError:
+        warning = True
+    if warning:
+        print("warning: activity log contains unreadable or malformed records", file=sys.stderr)
+    events.reverse()
+    return events
+
+
+def _show_session_log(conn, sid, as_json):
+    from cncli import store
+    sqlite_session = store.get_session(conn, sid)
+    tui_dir = _tui_session_dir(sid)
+    if sqlite_session and tui_dir:
+        print("error: ambiguous session %s (exists in SQLite and TUI)" % sid, file=sys.stderr)
+        return 1
+    if sqlite_session:
+        events = store.list_session_events(conn, sid)
+    elif tui_dir:
+        events = _read_tui_session_log(tui_dir / "session-logs" / (sid + ".jsonl"), sid)
+    else:
+        print("error: unknown session %s" % sid, file=sys.stderr)
+        return 1
+    if as_json:
+        _out.emit(events, True)
+    elif not events:
+        print("no activity recorded")
+    else:
+        for row in events:
+            print("%s %s %s" % (row["at"], row["event"], json.dumps(row["details"])))
+    return 0
+
+
 def cmd_ses(args):
     """One list for all sessions (open+closed). Numbers picked in TUI."""
     from cncli import lan, store
+    if (args.log is not None and
+            (args.delete is not None or args.resume is not None or args.session is not None
+             or args.interval is not None or args.new or args.close or args.open or args.all or args.watch)):
+        print("error: --log cannot be combined with other session options", file=sys.stderr)
+        return 2
     conn = store.open_db()
     try:
+        if args.log is not None:
+            return _show_session_log(conn, args.log, args.json)
         if args.delete:
             s = store.get_session(conn, args.delete)
             if s is None:
@@ -271,6 +397,7 @@ def cmd_ses(args):
                 print("error: no open session")
                 return 1
             store.close_session(conn, s["id"], bool(s["complete"]))
+            store.append_session_event(conn, s["id"], "session_closed", {})
             _out.emit({"closed": s["id"]}, args.json)
             return 0
         if args.new or args.resume:
@@ -283,18 +410,19 @@ def cmd_ses(args):
                 if s is None:
                     print("error: unknown session %s" % args.resume)
                     return 1
-                store.patch_session(conn, args.resume,
-                                    {"status": "open", "closed_at": None})
+                if store.resume_session(conn, args.resume):
+                    store.append_session_event(conn, args.resume, "session_resumed", {})
                 sid = args.resume
             else:
+                sid = store.create_session(conn, base)["id"]
+                record_session_opened(conn, sid)
                 h = lan.health(base)
-                s = store.create_session(conn, base)
                 if not h["ok"]:
-                    store.patch_session(conn, s["id"], {"complete": 0})
-                sid = s["id"]
+                    store.patch_session(conn, sid, {"complete": 0})
+                    store.append_session_event(conn, sid, "pc_failed", _pc_failure(h))
             print("session %s" % sid)
             if args.watch:
-                return open_and_watch(conn, sid, base, args.interval)
+                return open_and_watch(conn, sid, base, args.interval or 2)
             _out.emit({"opened": sid}, args.json)
             return 0
         rows = list(store.list_sessions(conn, 50))
@@ -326,33 +454,28 @@ def cmd_ses(args):
 
 def cmd_watch(args):
     """Live view of the active session. q/Ctrl+C stops, session stays open."""
-    from cncli import lan, store
+    from cncli import store
     base = _saved_base()
     if not base:
         print("no PC saved (run `cncli connect <base_url>`)")
         return 2
-    conn = store.open_db()
-    s = _active_session(conn, args.session)
-    if s is None:
-        print("error: no open session (use --session ID)")
-        return 1
-    ok, err = _drain(conn, s["id"], base)
-    total, cash, noncash = store.session_totals(conn, s["id"])
-    tag = "" if ok else " -- incomplete: %s" % err
-    print("tx total Rp %d (cash Rp %d, non-cash Rp %d)%s"
-          % (total, cash, noncash, tag))
-    if args.once:
-        return 0
-    try:
-        while True:
-            time.sleep(args.interval or 2)
-            ok, err = _drain(conn, s["id"], base)
-            total, cash, noncash = store.session_totals(conn, s["id"])
-            tag = "" if ok else " -- incomplete: %s" % err
-            print("tx total Rp %d (cash Rp %d, non-cash Rp %d)%s"
-                  % (total, cash, noncash, tag))
-    except KeyboardInterrupt:
-        print("watch stopped, session %s still open" % s["id"])
+    with closing(store.open_db()) as conn:
+        s = _active_session(conn, args.session)
+        if s is None:
+            print("error: no open session (use --session ID)")
+            return 1
+        try:
+            while True:
+                ok, err = _drain(conn, s["id"], base)
+                total, cash, noncash = store.session_totals(conn, s["id"])
+                tag = "" if ok else " -- incomplete: %s" % err
+                print("tx total Rp %d (cash Rp %d, non-cash Rp %d)%s"
+                      % (total, cash, noncash, tag))
+                if args.once:
+                    break
+                time.sleep(args.interval or 2)
+        except KeyboardInterrupt:
+            print("watch stopped, session %s still open" % s["id"])
     return 0
 
 
@@ -361,43 +484,59 @@ def cmd_count(args):
     return run_count(args, force_send=args.print)
 
 
+def _fix_fill(conn, session_id, day, n, args):
+    from cncli import store
+    before = store.get_fill(conn, session_id, day, n)
+    row = store.upsert_fill(conn, session_id, day, n, args.tunai, args.nontunai)
+    if row is not None:
+        target = {"pc_id": "pc", "day": row["day"], "sequence": row["n"]}
+        if before is None:
+            store.append_session_event(conn, session_id, "fill_created", {**target, **_amounts(row)})
+        else:
+            store.append_session_event(conn, session_id, "fill_edited", {
+                **target, "before": _amounts(before), "after": _amounts(row)})
+    return row
+
+
 def cmd_fix(args):
     """Fix anything: existing id=edit, missing number=fill (active session)."""
     from cncli import store
-    import datetime
-    conn = store.open_db()
-    s = _active_session(conn, args.session)
-    if s is None:
-        print("error: no open session (use --session ID)")
-        return 1
-    key = (args.key or "").strip()
-    if "|" in key:
-        day, _, num = key.rpartition("|")
-        row = store.upsert_fill(conn, s["id"], day.strip(), num.strip(),
-                                args.tunai, args.nontunai)
-        if row is None:
-            print("error: bad key or negative amount")
+    with closing(store.open_db()) as conn:
+        s = _active_session(conn, args.session)
+        if s is None:
+            print("error: no open session (use --session ID)")
             return 1
+        session_id = s["id"]
+        key = (args.key or "").strip()
+        if "|" in key:
+            day, _, num = key.rpartition("|")
+            row = _fix_fill(conn, session_id, day.strip(), num.strip(), args)
+            if row is None:
+                print("error: bad key or negative amount")
+                return 1
+            _out.emit(dict(row), args.json)
+            return 0
+        try:
+            sid = int(key)
+        except ValueError:
+            print("error: key is server id or DAY|N, e.g. 42 or 2026-10-16|12")
+            return 2
+        before = store.get_tx(conn, session_id, sid)
+        row = store.patch_tx(conn, session_id, sid, args.tunai, args.nontunai)
+        if row is not None:
+            if before is not None:
+                store.append_session_event(conn, session_id, "transaction_edited", {
+                    "pc_id": "pc", "server_id": sid, "before": _amounts(before), "after": _amounts(row)})
+            _out.emit(dict(row), args.json)
+            return 0
+        day = datetime.date.today().isoformat()
+        row = _fix_fill(conn, session_id, day, sid, args)
+        if row is None:
+            print("error: bad id or negative amount")
+            return 1
+        print("created fill %s|%s" % (day, sid))
         _out.emit(dict(row), args.json)
         return 0
-    try:
-        sid = int(key)
-    except (TypeError, ValueError):
-        print("error: key is server id or DAY|N, e.g. 42 or 2026-10-16|12")
-        return 2
-    row = store.patch_tx(conn, s["id"], sid, args.tunai, args.nontunai)
-    if row is not None:
-        _out.emit(dict(row), args.json)
-        return 0
-    day = datetime.date.today().isoformat()
-    row = store.upsert_fill(conn, s["id"], day, sid,
-                            args.tunai, args.nontunai)
-    if row is None:
-        print("error: bad id or negative amount")
-        return 1
-    print("created fill %s|%s" % (day, sid))
-    _out.emit(dict(row), args.json)
-    return 0
 
 
 def cmd_pc(args):
@@ -541,11 +680,10 @@ def build_parser():
     p.add_argument("--watch", action="store_true", help="watch after new/resume")
     p.add_argument("--resume", metavar="ID", help="reopen a closed session")
     p.add_argument("--delete", metavar="ID", help="delete a closed session")
+    p.add_argument("--log", metavar="ID", help="show activity for a CLI or TUI session")
     p.add_argument("--session", metavar="ID", help="session id (default active)")
-    p.add_argument("--interval", type=int, default=2, help="poll seconds")
-    p.set_defaults(func=cmd_ses, open=False, all=False, new=False,
-                   close=False, watch=False, resume=None, delete=None,
-                   session=None, interval=2)
+    p.add_argument("--interval", type=int, help="poll seconds (default: 2)")
+    p.set_defaults(func=cmd_ses)
     p = sub.add_parser("watch", help="live view, q stops, session stays open")
     p.add_argument("--session", metavar="ID", help="session id (default active)")
     p.add_argument("--interval", type=int, default=2, help="poll seconds")

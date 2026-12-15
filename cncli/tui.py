@@ -219,8 +219,8 @@ def session_wizard():
         " | INCOMPLETE" if not picked["complete"] else ""))
     if _read("resume + watch %s? [y/N]: " % picked["id"]).lower() != "y":
         return None
-    _store.patch_session(conn, picked["id"],
-                         {"status": "open", "closed_at": None})
+    if _store.resume_session(conn, picked["id"]):
+        _store.append_session_event(conn, picked["id"], "session_resumed", {})
     from cncli.cli import open_and_watch
     return open_and_watch(conn, picked["id"],
                           picked["base_url"] or _saved_base(),
@@ -235,7 +235,8 @@ def _wizard_new_session(conn):
             return None
     s = _store.create_session(conn, base)
     print("session %s" % s["id"])
-    from cncli.cli import open_and_watch
+    from cncli.cli import open_and_watch, record_session_opened
+    record_session_opened(conn, s["id"])
     return open_and_watch(conn, s["id"], base, WATCH_INTERVAL_S)
 
 

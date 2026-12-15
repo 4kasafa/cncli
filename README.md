@@ -39,6 +39,7 @@ cncli menu               # same menu, explicit (TTY only)
 cncli connect http://192.168.1.5:8765   # save PC address (one WiFi, port 8765)
 cncli status             # check PC health (needs connect first)
 cncli ses                # all sessions (*=open !=incomplete, --new/--close)
+cncli ses --log ID       # newest-first activity for a CLI or React TUI session
 cncli watch --once       # live view once (default polls 2s, q stops)
 cncli count 100k*5,50k*2 --print  # stepper in TUI, one-shot in CLI
 cncli fix 42 --tunai 50000 --nontunai 0  # edit id or fill missing number
@@ -53,7 +54,7 @@ open, `esc/h` back, `q` quit:
 
 | Key | View | Does |
 |-----|------|------|
-| 1 / s | Live | open/close/resume session, pulls tx every 2s, fill missing (!), fix rows, history |
+| 1 / s | Live | open/close/resume, pull tx every 2s, fill missing (!), fix rows, `l` activity log from Live or History |
 | 2 / p | Print | 11 denominations (digits type straight in), expense + note, 58/80 receipt preview, send to PC printer |
 | 3 / c | Computers | PC list + status, add/edit forms, control page: watcher/log/wipe (PIN on demand) |
 | 4 / d | Deposits | GAS sign-in, archive cache-first, conflict diff page local/gas, account |
@@ -65,6 +66,10 @@ Rules: PIN is always via hidden prompt, never `--pin`
 (keeps it out of shell history). `WIPE` needs typed `HAPUS`,
 shutdown needs typed `YES`. Data lives in `~/.cncli/`
 (config + SQLite + chmod-600 credentials; TUI state under `~/.cncli/tui/`).
+
+Activity logs start with new events and stay with the session until it is
+deleted. Use `--json` for all event details, or in the TUI use `j/k` to
+select an event, arrows/Page Up/Page Down to scroll, and `Esc/h` to go back.
 
 ## Examples
 

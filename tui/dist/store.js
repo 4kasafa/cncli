@@ -2,6 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { positiveInt } from "./fmt.js";
+export function amounts({ tunai, nontunai, total }) {
+    return { tunai, nontunai, total };
+}
 function baseDir() {
     return process.env.CNCLI_TUI_DIR || path.join(os.homedir(), ".cncli", "tui");
 }
@@ -33,6 +36,95 @@ function writeJson(name, v) {
 function nowIso() {
     return new Date().toISOString();
 }
+function sessionLogPath(sessionId) {
+    return /^s_[0-9]+_[0-9]+$/.test(sessionId) ? filePath("session-logs/" + sessionId + ".jsonl") : null;
+}
+export function appendSessionEvent(sessionId, event, details) {
+    const p = sessionLogPath(sessionId);
+    if (!p)
+        return false;
+    try {
+        const record = { session_id: sessionId, at: nowIso(), event, details };
+        const json = JSON.stringify(record);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        const fd = fs.openSync(p, "a+");
+        try {
+            const size = fs.fstatSync(fd).size;
+            let prefix = "";
+            if (size) {
+                const last = Buffer.allocUnsafe(1);
+                if (fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10)
+                    prefix = "\n";
+            }
+            fs.writeFileSync(fd, prefix + json + "\n");
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+export function listSessionEvents(sessionId) {
+    const p = sessionLogPath(sessionId);
+    const events = [];
+    let warning = !p;
+    if (!p)
+        return { events, warning };
+    let fd;
+    try {
+        fd = fs.openSync(p, "r");
+        try {
+            const buf = Buffer.allocUnsafe(64 * 1024);
+            const pending = [];
+            const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+            const readLine = (bytes) => {
+                try {
+                    const v = JSON.parse(decoder.decode(bytes));
+                    if (v?.session_id === sessionId && typeof v.at === "string" && typeof v.event === "string"
+                        && v.details && typeof v.details === "object" && !Array.isArray(v.details) && Object.keys(v).length === 4) {
+                        events.push(v);
+                        return;
+                    }
+                }
+                catch {
+                    // Keep going after malformed JSON or UTF-8.
+                }
+                warning = true;
+            };
+            let n;
+            while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+                const chunk = buf.subarray(0, n);
+                let start = 0;
+                for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+                    const line = chunk.subarray(start, end);
+                    if (pending.length) {
+                        pending.push(line);
+                        readLine(Buffer.concat(pending));
+                        pending.length = 0;
+                    }
+                    else
+                        readLine(line);
+                    start = end + 1;
+                }
+                if (start < n)
+                    pending.push(Buffer.from(chunk.subarray(start)));
+            }
+            if (pending.length)
+                readLine(pending.length === 1 ? pending[0] : Buffer.concat(pending));
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+    }
+    catch (err) {
+        if (fd !== undefined || err.code !== "ENOENT")
+            warning = true;
+    }
+    return { events: events.reverse(), warning };
+}
 export function toInt(v) {
     const n = parseInt(String(v == null ? "" : v), 10);
     return isNaN(n) ? 0 : n;
@@ -57,7 +149,7 @@ function sessions() {
     return Array.isArray(a) ? a : [];
 }
 function saveSessions(a) {
-    writeJson("sessions.json", a);
+    return writeJson("sessions.json", a);
 }
 function txAll() {
     const v = readJson("tx.json", {});
@@ -74,7 +166,7 @@ export async function createSession(comps) {
         if (!c || !c.id || !c.base || seen[c.id])
             continue;
         seen[c.id] = true;
-        pcs.push({ comp_id: c.id, name: c.name || c.id, base: c.base, last_seen: 0, complete: 1, alive: 1 });
+        pcs.push({ comp_id: c.id, name: c.name || c.id, base: c.base, last_seen: 0, complete: 1, alive: 1, failure_logged: false });
     }
     const a = sessions();
     const s = {
@@ -87,7 +179,11 @@ export async function createSession(comps) {
         count: 0,
     };
     a.unshift(s);
-    saveSessions(a.slice(0, 50));
+    const saved = a.length > 50
+        ? removeSessions(a.slice(0, 50), a.slice(50).map((x) => x.id))
+        : saveSessions(a);
+    if (!saved)
+        throw new Error("Failed to save new session");
     return s;
 }
 export async function getSession(id) {
@@ -101,22 +197,39 @@ export async function getSession(id) {
 export async function listSessions(limit) {
     return sessions().slice(0, limit || 20);
 }
-export async function patchSession(id, patch) {
+export async function patchSession(id, patch, from) {
     const a = sessions();
     let hit = null;
     for (const s of a) {
-        if (s.id !== id)
+        if (s.id !== id || (from && s.status !== from))
             continue;
         Object.assign(s, patch);
         hit = s;
         break;
     }
-    if (hit)
-        saveSessions(a);
-    return hit;
+    return hit && saveSessions(a) ? hit : null;
 }
 export async function closeSession(id, complete) {
-    return patchSession(id, { status: "closed", closed_at: nowIso(), complete: complete ? 1 : 0 });
+    return patchSession(id, { status: "closed", closed_at: nowIso(), complete: complete ? 1 : 0 }, "open");
+}
+export async function reconcileSessionFailures(session) {
+    const { events, warning } = listSessionEvents(session.id);
+    const latest = new Map();
+    for (const { event, details } of events) {
+        if ((event === "pc_failed" || event === "pc_recovered") &&
+            typeof details.pc_id === "string" && !latest.has(details.pc_id)) {
+            latest.set(details.pc_id, event === "pc_failed");
+        }
+    }
+    let changed = false;
+    for (const pc of session.pcs || []) {
+        const failed = latest.get(pc.comp_id) ?? (warning && !!pc.failure_logged);
+        if (pc.failure_logged !== failed) {
+            pc.failure_logged = failed;
+            changed = true;
+        }
+    }
+    return !changed || !!(await patchSession(session.id, { pcs: session.pcs }));
 }
 export async function addPc(sessionId, comp) {
     const a = sessions();
@@ -128,13 +241,11 @@ export async function addPc(sessionId, comp) {
             s.pcs = [];
         if (s.pcs.some((p) => p.comp_id === comp.id))
             return null;
-        s.pcs.push({ comp_id: comp.id, name: comp.name || comp.id, base: comp.base, last_seen: 0, complete: 1, alive: 1 });
+        s.pcs.push({ comp_id: comp.id, name: comp.name || comp.id, base: comp.base, last_seen: 0, complete: 1, alive: 1, failure_logged: false });
         hit = s;
         break;
     }
-    if (hit)
-        saveSessions(a);
-    return hit;
+    return hit && saveSessions(a) ? hit : null;
 }
 export async function patchPc(sessionId, compId, patch) {
     const a = sessions();
@@ -154,9 +265,94 @@ export async function patchPc(sessionId, compId, patch) {
         s.complete = pcs.every((p) => toInt(p.complete)) ? 1 : 0;
         break;
     }
-    if (hit)
-        saveSessions(a);
-    return hit;
+    return hit && saveSessions(a) ? hit : null;
+}
+function removeSessions(remaining, ids) {
+    const removed = new Set(ids);
+    const replacements = [["sessions.json", remaining]];
+    const staged = [];
+    function stage(file, log) {
+        const backup = file + ".rollback";
+        if (fs.lstatSync(backup, { throwIfNoEntry: false }) || fs.lstatSync(backup + ".link", { throwIfNoEntry: false })) {
+            throw new Error("A staged original still needs recovery");
+        }
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (!stat && log)
+            return;
+        if (!stat?.isFile())
+            throw new Error("Cannot stage a non-file");
+        fs.renameSync(file, backup);
+        staged.push({ file, backup, log });
+    }
+    try {
+        for (const name of ["tx.json", "fills.json"]) {
+            const file = filePath(name);
+            if (!fs.lstatSync(file, { throwIfNoEntry: false }))
+                continue;
+            // Unlike ordinary reads, an unreadable store must not look empty during removal.
+            const data = JSON.parse(fs.readFileSync(file, "utf8"));
+            if (!data || typeof data !== "object" || Array.isArray(data))
+                throw new Error("Invalid session data");
+            let changed = false;
+            for (const key of Object.keys(data)) {
+                const sep = key.indexOf("|");
+                if (sep < 0 || !removed.has(key.slice(0, sep)))
+                    continue;
+                delete data[key];
+                changed = true;
+            }
+            if (changed)
+                replacements.push([name, data]);
+        }
+        for (const [name] of replacements)
+            stage(filePath(name), false);
+        for (const id of ids) {
+            const file = sessionLogPath(id);
+            if (!file)
+                throw new Error("Invalid session ID");
+            stage(file, true);
+        }
+        for (const [name, data] of replacements) {
+            if (!writeJson(name, data))
+                throw new Error("Failed to replace session data");
+        }
+        for (let i = replacements.length; i < staged.length; i++) {
+            const entry = staged[i];
+            // If later log unlinks can still fail, keep this original without copying it.
+            if (i + 1 < staged.length) {
+                fs.linkSync(entry.backup, entry.backup + ".link");
+                entry.linked = true;
+            }
+            fs.unlinkSync(entry.backup);
+            entry.unlinked = true;
+        }
+    }
+    catch {
+        for (const entry of staged.reverse()) {
+            try {
+                fs.renameSync(entry.backup + (entry.unlinked ? ".link" : ""), entry.file);
+                if (entry.linked && !entry.unlinked)
+                    fs.unlinkSync(entry.backup + ".link");
+            }
+            catch {
+                // Leave any un-restored original under its rollback name for recovery.
+            }
+        }
+        return false;
+    }
+    // The new stores are published and the logs removed; discard rollback copies.
+    for (const entry of staged) {
+        const obsolete = entry.log ? (entry.linked ? entry.backup + ".link" : null) : entry.backup;
+        if (!obsolete)
+            continue;
+        try {
+            fs.unlinkSync(obsolete);
+        }
+        catch {
+            // A failed cleanup leaves the old data recoverable, not in the active store.
+        }
+    }
+    return true;
 }
 export async function deleteSession(id) {
     const a = sessions();
@@ -164,29 +360,7 @@ export async function deleteSession(id) {
     if (at < 0 || a[at].status === "open")
         return false;
     a.splice(at, 1);
-    saveSessions(a);
-    const t = txAll();
-    const pre = id + "|";
-    let changed = false;
-    for (const k of Object.keys(t)) {
-        if (k.startsWith(pre)) {
-            delete t[k];
-            changed = true;
-        }
-    }
-    if (changed)
-        writeJson("tx.json", t);
-    const f = fillsAll();
-    let ch2 = false;
-    for (const k of Object.keys(f)) {
-        if (k.startsWith(pre)) {
-            delete f[k];
-            ch2 = true;
-        }
-    }
-    if (ch2)
-        writeJson("fills.json", f);
-    return true;
+    return removeSessions(a, [id]);
 }
 export async function getLastSeen(sessionId, compId) {
     for (const s of sessions()) {
@@ -214,12 +388,12 @@ export async function upsertTx(sessionId, compId, rows) {
         if (r.no_transaksi)
             seenNo[r.no_transaksi] = true;
     }
-    let added = 0;
     let maxId = 0;
     const ids = [];
+    const insertedIndexes = [];
     for (const r of cur)
         maxId = Math.max(maxId, toInt(r.server_id));
-    for (const r of rows || []) {
+    for (const [index, r] of rows.entries()) {
         const sid = toInt(r.server_id);
         if (sid > maxId)
             maxId = sid;
@@ -234,8 +408,8 @@ export async function upsertTx(sessionId, compId, rows) {
         if (r.no_transaksi)
             seenNo[r.no_transaksi] = true;
         cur.push(r);
-        added++;
         ids.push(tid(compId, sid));
+        insertedIndexes.push(index);
     }
     cur.sort((a, b) => toInt(a.server_id) - toInt(b.server_id));
     if (cur.length > CAP_PER_PC)
@@ -269,7 +443,7 @@ export async function upsertTx(sessionId, compId, rows) {
         await patchSession(sessionId, { count });
     }
     await patchPc(sessionId, compId, { last_seen: lastSeen });
-    return { added, lastSeen, ids };
+    return { added: ids.length, lastSeen, ids, insertedIndexes };
 }
 export async function patchTx(sessionId, t, tunai, nontunai) {
     const parts = splitTid(t);
@@ -283,14 +457,14 @@ export async function patchTx(sessionId, t, tunai, nontunai) {
     for (const r of cur) {
         if (toInt(r.server_id) !== toInt(parts.sid))
             continue;
+        const before = amounts(r);
         r.tunai = tt;
         r.nontunai = nt;
         r.total = tt + nt;
         r.kategori = tt > 0 && nt > 0 ? "Split" : tt > 0 ? "Tunai" : nt > 0 ? "Nontunai" : r.kategori || "";
         r.edited = 1;
         all[key] = cur;
-        writeJson("tx.json", all);
-        return r;
+        return writeJson("tx.json", all) ? { before, after: r } : null;
     }
     return null;
 }

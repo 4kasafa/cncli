@@ -26,12 +26,16 @@ async function get(url, ms) {
     try {
         const res = await fetch(url, { signal: ctrl.signal });
         if (!res.ok)
-            return { ok: false, error: "HTTP " + res.status };
+            return { ok: false, status: res.status, category: "http", error: "HTTP " + res.status };
         return { ok: true, data: await res.json() };
     }
-    catch (e) {
-        const err = e;
-        return { ok: false, error: err && err.name === "AbortError" ? "timeout" : String((err && err.message) || err) };
+    catch (err) {
+        const e = err;
+        const code = e?.cause?.code ?? e?.code;
+        if (ctrl.signal.aborted || e?.name === "TimeoutError" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") {
+            return { ok: false, status: null, category: "timeout", error: "timeout" };
+        }
+        return { ok: false, status: null, category: "connection", error: "connection failed" };
     }
     finally {
         clearTimeout(t);
@@ -62,7 +66,7 @@ export async function fetchTx(baseUrl, since, limit) {
     const lim = limit || 50;
     const r = await get(base(baseUrl) + "/api/transactions?since=" + encodeURIComponent(toInt(since)) + "&limit=" + encodeURIComponent(lim));
     if (!r.ok)
-        return { ok: false, error: r.error, rows: [] };
+        return { ...r, rows: [] };
     const d = r.data;
     const arr = Array.isArray(d) ? d : d && Array.isArray(d.rows) ? d.rows : [];
     return { ok: true, rows: arr.map((x) => normRow(x)) };

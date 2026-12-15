@@ -1,12 +1,20 @@
-import test from "node:test";
+import test, { after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fetchTx } from "../dist/lan.js";
 import * as Store from "../dist/store.js";
 import { buildItems, noUrutText } from "../dist/txmerge.js";
 
-process.env.CNCLI_TUI_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "cncli-tui-test-"));
+const originalTuiDir = process.env.CNCLI_TUI_DIR;
+const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "cncli-tui-test-"));
+process.env.CNCLI_TUI_DIR = storeDir;
+after(() => {
+  fs.rmSync(storeDir, { recursive: true, force: true });
+  if (originalTuiDir === undefined) delete process.env.CNCLI_TUI_DIR;
+  else process.env.CNCLI_TUI_DIR = originalTuiDir;
+});
 
 
 const tx = (id: number, opts: Record<string, unknown> = {}) => ({
@@ -38,9 +46,10 @@ test("store roundtrip: sesi, upsert tx dedupe, patchTx, fills, hapus", async () 
 
   const patched = await Store.patchTx(s.id, Store.tid("c1", 1), 700, 300);
   assert.ok(patched);
-  assert.equal(patched.total, 1000);
-  assert.equal(patched.kategori, "Split");
-  assert.equal(patched.edited, 1);
+  assert.deepEqual(patched.before, { tunai: 1000, nontunai: 0, total: 1000 });
+  assert.equal(patched.after.total, 1000);
+  assert.equal(patched.after.kategori, "Split");
+  assert.equal(patched.after.edited, 1);
 
   const rows = await Store.listTx(s.id);
   assert.equal(rows.length, 4);
@@ -168,4 +177,203 @@ test("creds roundtrip", () => {
   assert.equal(c?.password, "rahasia");
   Store.clearCreds();
   assert.equal(Store.loadCreds(), null);
+});
+
+function isolateStore(t: TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cncli-tui-log-"));
+  process.env.CNCLI_TUI_DIR = dir;
+  t.after(() => {
+    process.env.CNCLI_TUI_DIR = storeDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+const logPath = (dir: string, id: string) => path.join(dir, "session-logs", id + ".jsonl");
+const testPc = { id: "a", name: "Register A", base: "http://127.0.0.1:8765" };
+
+test("activity JSONL round trips, skips bad lines and appends after an unterminated line", async (t) => {
+  const dir = isolateStore(t);
+  const { id } = await Store.createSession([testPc]);
+  assert.deepEqual(Store.listSessionEvents(id), { events: [], warning: false });
+  assert.equal(Store.appendSessionEvent("../outside", "session_closed", {}), false);
+  assert.equal(Store.appendSessionEvent(id + "\n", "session_closed", {}), false);
+  const details = { pcs: [{ pc_id: testPc.id, pc_name: "É".repeat(40_000) }] };
+  assert.ok(Store.appendSessionEvent(id, "session_opened", details));
+  const file = logPath(dir, id);
+  const first = fs.readFileSync(file);
+  // A complete record lacking its terminator must survive the next append.
+  fs.truncateSync(file, first.length - 1);
+  assert.ok(Store.appendSessionEvent(id, "session_resumed", {}));
+  const before = Store.listSessionEvents(id);
+  assert.equal(before.warning, false);
+  assert.deepEqual(before.events[1].details, details);
+  fs.appendFileSync(file, Buffer.from([0xff, 10]));
+  fs.appendFileSync(file, '{"unfinished":');
+  assert.ok(Store.appendSessionEvent(id, "session_closed", {}));
+  const { events, warning } = Store.listSessionEvents(id);
+  assert.equal(warning, true);
+  assert.deepEqual(events.map(({ event }) => event), ["session_closed", "session_resumed", "session_opened"]);
+  assert.deepEqual(events.slice(1), before.events);
+  for (const e of events) {
+    assert.deepEqual(Object.keys(e).sort(), ["at", "details", "event", "session_id"]);
+    assert.equal(e.session_id, id);
+    assert.match(e.at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  }
+});
+
+test("activity reader keeps complete records when a later chunk cannot be read", async (t) => {
+  isolateStore(t);
+  const { id } = await Store.createSession([]);
+  assert.ok(Store.appendSessionEvent(id, "session_opened", { pcs: [] }));
+  const [opened] = Store.listSessionEvents(id).events;
+  assert.ok(Store.appendSessionEvent(id, "transactions_added", { transactionData: "x".repeat(70_000) }));
+  const realRead = fs.readSync;
+  let reads = 0;
+  t.mock.method(fs, "readSync", (...args: Parameters<typeof fs.readSync>) => {
+    if (++reads === 2) throw new Error("read failed");
+    return realRead(...args);
+  });
+  assert.deepEqual(Store.listSessionEvents(id), { events: [opened], warning: true });
+});
+
+test("reattaching repairs both sides of a log/PC-marker crash", async (t) => {
+  isolateStore(t);
+  const { id } = await Store.createSession([testPc, { ...testPc, id: "b" }]);
+  await Store.patchPc(id, "b", { failure_logged: true });
+  for (const pc_id of ["a", "b"]) {
+    assert.ok(Store.appendSessionEvent(id, "pc_failed", { pc_id, status: 503, category: "http", error: "HTTP 503" }));
+  }
+  assert.ok(Store.appendSessionEvent(id, "pc_recovered", { pc_id: "b" }));
+  assert.ok(Store.appendSessionEvent(id, "session_closed", {}));
+  assert.ok(await Store.reconcileSessionFailures((await Store.getSession(id))!));
+  assert.deepEqual((await Store.getSession(id))?.pcs.map((p) => p.failure_logged), [true, false]);
+  assert.ok(Store.appendSessionEvent(id, "pc_recovered", { pc_id: "a" }));
+  assert.ok(await Store.reconcileSessionFailures((await Store.getSession(id))!));
+  assert.deepEqual((await Store.getSession(id))?.pcs.map((p) => p.failure_logged), [false, false]);
+  assert.deepEqual(Store.listSessionEvents(id).events.map((e) => e.event),
+    ["pc_recovered", "session_closed", "pc_recovered", "pc_failed", "pc_failed"]);
+});
+
+test("fetchTx distinguishes HTTP status, timeout and connection without exposing raw errors", async (t) => {
+  const responses = [
+    new Response('{"error":"private body"}', { status: 503 }),
+    new DOMException("private diagnostic", "TimeoutError"),
+    new TypeError("private URL"),
+  ];
+  t.mock.method(globalThis, "fetch", async () => {
+    const result = responses.shift();
+    if (result instanceof Response) return result;
+    throw result;
+  });
+  for (const [status, category, error] of [[503, "http", "HTTP 503"],
+    [null, "timeout", "timeout"], [null, "connection", "connection failed"]]) {
+    assert.deepEqual(await fetchTx(testPc.base, 0), { ok: false, rows: [], status, category, error });
+  }
+});
+
+async function loggedSession() {
+  const s = await Store.createSession([testPc]);
+  await Store.upsertTx(s.id, testPc.id, [tx(1)]);
+  await Store.upsertFill(s.id, "", "", 2, 40, 10);
+  const closed = await Store.closeSession(s.id, true);
+  assert.ok(closed);
+  assert.ok(Store.appendSessionEvent(s.id, "session_closed", {}));
+  return closed;
+}
+
+test("delete and prune remove session data and logs without touching other sessions", async (t) => {
+  const dir = isolateStore(t);
+  const doomed = await loggedSession();
+  const retained = await loggedSession();
+  assert.ok(await Store.deleteSession(doomed.id));
+  assert.equal(fs.existsSync(logPath(dir, doomed.id)), false);
+  assert.deepEqual(await Store.listTx(doomed.id), []);
+  assert.deepEqual(await Store.getFills(doomed.id), {});
+  const last = await loggedSession();
+  const sessions = path.join(dir, "sessions.json");
+  const fillers = Array.from({ length: 48 }, (_, i) => ({ ...last, id: `s_0_${i}` }));
+  fs.writeFileSync(sessions, JSON.stringify([last, ...fillers, retained]));
+  const newest = await Store.createSession([]);
+  assert.equal((await Store.listSessions(51)).length, 50);
+  assert.equal((await Store.listSessions(1))[0].id, newest.id);
+  assert.equal(await Store.getSession(retained.id), null);
+  assert.equal(fs.existsSync(logPath(dir, retained.id)), false);
+  assert.deepEqual(await Store.listTx(retained.id), []);
+  assert.deepEqual(await Store.getFills(retained.id), {});
+  assert.equal((await Store.listTx(last.id))[0].total, 1000);
+  assert.equal((await Store.getFills(last.id))["||2"].total, 50);
+  assert.equal(Store.listSessionEvents(last.id).events[0].event, "session_closed");
+});
+
+test("failed staging, replacement, or log removal rolls back all session files", async (t) => {
+  const dir = isolateStore(t);
+  const old = await loggedSession();
+  const file = logPath(dir, old.id);
+  const sessions = path.join(dir, "sessions.json");
+  const files = [sessions, path.join(dir, "tx.json"), path.join(dir, "fills.json"), file];
+  const snapshot = () => files.map((p) => fs.readFileSync(p));
+  const before = snapshot();
+  const rename = fs.renameSync;
+  const staging = t.mock.method(fs, "renameSync", (src, dst) => {
+    if (src === file) throw new Error("cannot stage activity");
+    rename(src, dst);
+  });
+  assert.equal(await Store.deleteSession(old.id), false);
+  assert.deepEqual(snapshot(), before);
+  staging.mock.restore();
+  const replacement = t.mock.method(fs, "renameSync", (src, dst) => {
+    if (src === files[2] + ".tmp") throw new Error("cannot replace fills");
+    rename(src, dst);
+  });
+  assert.equal(await Store.deleteSession(old.id), false);
+  assert.deepEqual(snapshot(), before);
+  replacement.mock.restore();
+
+  const fillers = Array.from({ length: 49 }, (_, i) => ({ ...old, id: `s_0_${i}` }));
+  fs.writeFileSync(sessions, JSON.stringify([...fillers, old]));
+  const beforePrune = snapshot();
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, "unlinkSync", (p) => {
+    if (String(p).startsWith(file)) throw new Error("cannot remove activity");
+    unlink(p);
+  });
+  assert.equal(await Store.deleteSession(old.id), false);
+  await assert.rejects(Store.createSession([]), /Failed to save new session/);
+  assert.deepEqual(snapshot(), beforePrune);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
+});
+
+test("failed prune restores logs already removed, and failed restore retains the original", async (t) => {
+  const dir = isolateStore(t);
+  const old = await loggedSession();
+  const older = { ...old, id: "s_0_100" };
+  const file = logPath(dir, old.id), earlier = logPath(dir, older.id);
+  const sessions = path.join(dir, "sessions.json");
+  const fillers = Array.from({ length: 49 }, (_, i) => ({ ...old, id: `s_0_${i}` }));
+  const originalSessions = JSON.stringify([...fillers, old, older]);
+  fs.writeFileSync(sessions, originalSessions);
+  assert.ok(Store.appendSessionEvent(older.id, "session_closed", {}));
+  const originalLog = fs.readFileSync(file, "utf8");
+  const earlierLog = fs.readFileSync(earlier, "utf8");
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, "unlinkSync", (p) => {
+    if (String(p).startsWith(earlier)) throw new Error("cannot remove older log");
+    unlink(p);
+  });
+  await assert.rejects(Store.createSession([]), /Failed to save new session/);
+  assert.equal(fs.readFileSync(sessions, "utf8"), originalSessions);
+  assert.equal(fs.readFileSync(file, "utf8"), originalLog);
+  assert.equal(fs.readFileSync(earlier, "utf8"), earlierLog);
+
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (src, dst) => {
+    if (dst === earlier) throw new Error("cannot restore older log");
+    rename(src, dst);
+  });
+  assert.equal(await Store.deleteSession(older.id), false);
+  assert.equal(fs.readFileSync(sessions, "utf8"), originalSessions);
+  const staged = fs.readdirSync(path.dirname(earlier)).find((name) => name.startsWith(path.basename(earlier) + "."));
+  assert.ok(staged);
+  assert.equal(fs.readFileSync(path.join(path.dirname(earlier), staged), "utf8"), earlierLog);
 });

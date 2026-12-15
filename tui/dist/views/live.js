@@ -1,4 +1,4 @@
-import { jsx as _jsx, jsxs as _jsxs } from "@opentui/react/jsx-runtime";
+import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "@opentui/react/jsx-runtime";
 import { useEffect, useRef, useState } from "react";
 import { useKeyboard, useTerminalDimensions } from "@opentui/react";
 import { TextAttributes } from "@opentui/core";
@@ -10,6 +10,10 @@ import * as Store from "../store.js";
 import * as Comps from "../comps.js";
 import * as TxMerge from "../txmerge.js";
 import { cleanNum, dots, rupiah } from "../fmt.js";
+const LOG_SAVE_WARNING = "activity log could not be saved";
+function clampIndex(index, count) {
+    return Math.max(0, Math.min(index, count - 1));
+}
 function pcLabel(pcs) {
     const names = (pcs || []).map((p) => p.name || p.comp_id);
     if (!names.length)
@@ -69,7 +73,7 @@ export function LiveView({ onBack }) {
         sessionId: null,
         pcs: [],
         seq: 0,
-        polling: false,
+        polling: null,
         cursor: 0,
         items: [],
         totals: { tunai: 0, nontunai: 0, all: 0, count: 0 },
@@ -82,6 +86,7 @@ export function LiveView({ onBack }) {
         picker: null,
         history: [],
         histCursor: 0,
+        log: null,
         pendingDelete: null,
         msg: { t: "", tone: "dim" },
     });
@@ -91,6 +96,17 @@ export function LiveView({ onBack }) {
     const timerRef = useRef(null);
     function say(t, tone) {
         st.current.msg = { t, tone };
+    }
+    function record(sessionId, event, details) {
+        if (Store.appendSessionEvent(sessionId, event, details))
+            return true;
+        say(LOG_SAVE_WARNING, "bad");
+        rerender();
+        return false;
+    }
+    function showLog(id) {
+        st.current.log = { id, cursor: 0, ...Store.listSessionEvents(id) };
+        rerender();
     }
     function stopTimer() {
         if (timerRef.current) {
@@ -129,13 +145,11 @@ export function LiveView({ onBack }) {
         if (!s.sessionId) {
             s.items = [];
             s.totals = { tunai: 0, nontunai: 0, all: 0, count: 0 };
-            s.history = await Store.listSessions(10);
+            s.history = await Store.listSessions(50);
             paintStatus();
             rerender();
             return;
         }
-        const sess = await Store.getSession(s.sessionId);
-        s.pcs = sess?.pcs || [];
         const rows = await Store.listTx(s.sessionId);
         const fills = await Store.getFills(s.sessionId);
         s.items = TxMerge.buildItems(rows, fills);
@@ -160,22 +174,47 @@ export function LiveView({ onBack }) {
     }
     async function drainPc(my, pc) {
         const s = st.current;
+        const sessionId = s.sessionId;
+        if (!sessionId)
+            return;
         let since = pc.last_seen || 0;
         for (;;) {
             if (my !== s.seq)
-                return true;
+                return;
             const r = await Lan.fetchTx(pc.base, since, 50);
+            if (my !== s.seq)
+                return;
             if (!r.ok) {
+                if (!pc.failure_logged &&
+                    record(sessionId, "pc_failed", { pc_id: pc.comp_id, status: r.status, category: r.category, error: r.error })) {
+                    pc.failure_logged = true;
+                }
                 pc.alive = 0;
                 pc.complete = 0;
-                if (s.sessionId)
-                    await Store.patchPc(s.sessionId, pc.comp_id, { alive: 0, complete: 0 });
-                return false;
+                await Store.patchPc(sessionId, pc.comp_id, { alive: 0, complete: 0, failure_logged: pc.failure_logged });
+                return;
+            }
+            if (pc.failure_logged && record(sessionId, "pc_recovered", { pc_id: pc.comp_id })) {
+                pc.failure_logged = false;
+                await Store.patchPc(sessionId, pc.comp_id, { failure_logged: false });
             }
             if (r.rows.length) {
-                const up = await Store.upsertTx(s.sessionId, pc.comp_id, r.rows);
-                if (up)
-                    pc.last_seen = up.lastSeen;
+                const up = await Store.upsertTx(sessionId, pc.comp_id, r.rows).catch(() => {
+                    say("could not save transactions.", "bad");
+                    return null;
+                });
+                if (!up)
+                    return;
+                pc.last_seen = up.lastSeen;
+                if (up.ids.length) {
+                    record(sessionId, "transactions_added", {
+                        pc_id: pc.comp_id,
+                        transactions: up.insertedIndexes.map((i) => {
+                            const row = r.rows[i];
+                            return { server_id: row.server_id, sequence: row.no_urut, ...Store.amounts(row) };
+                        }),
+                    });
+                }
             }
             if (r.rows.length < 50)
                 break;
@@ -183,35 +222,25 @@ export function LiveView({ onBack }) {
         }
         pc.alive = 1;
         pc.complete = 1;
-        if (s.sessionId)
-            await Store.patchPc(s.sessionId, pc.comp_id, { alive: 1, complete: 1, last_seen: pc.last_seen || 0 });
-        return true;
-    }
-    async function drain(my) {
-        const s = st.current;
-        let allOk = true;
-        for (const pc of s.pcs) {
-            if (my !== s.seq)
-                return true;
-            if (!(await drainPc(my, pc)))
-                allOk = false;
-        }
-        if (my !== s.seq)
-            return true;
-        await reload();
-        return allOk;
+        await Store.patchPc(sessionId, pc.comp_id, { alive: 1, complete: 1, last_seen: pc.last_seen, failure_logged: pc.failure_logged });
     }
     async function pollOnce(my) {
         const s = st.current;
-        if (my !== s.seq || s.polling)
+        if (my !== s.seq || s.polling === my)
             return;
-        s.polling = true;
+        s.polling = my;
         try {
-            await drain(my);
+            for (const pc of s.pcs) {
+                if (my !== s.seq)
+                    return;
+                await drainPc(my, pc);
+            }
+            if (my === s.seq)
+                await reload();
         }
         finally {
-            if (my === s.seq)
-                s.polling = false;
+            if (s.polling === my)
+                s.polling = null;
         }
     }
     async function openSession(picks) {
@@ -223,15 +252,24 @@ export function LiveView({ onBack }) {
         s.editingTid = null;
         s.editingFill = null;
         s.pendingDelete = null;
-        const sess = await Store.createSession(picks);
+        let sess;
+        try {
+            sess = await Store.createSession(picks);
+        }
+        catch {
+            say("could not save new session.", "bad");
+            rerender();
+            return;
+        }
         s.sessionId = sess.id;
         s.pcs = sess.pcs;
         s.status = "draining...";
         for (const p of picks)
             Comps.touch(p.id);
-        await reload();
         say(`session ${sess.id} opened (${sess.pcs.length} pc)`, "ok");
-        await drain(my);
+        record(sess.id, "session_opened", { pcs: sess.pcs.map((p) => ({ pc_id: p.comp_id, pc_name: p.name })) });
+        await reload();
+        await pollOnce(my);
         if (my !== s.seq)
             return;
         startTimer(my);
@@ -243,10 +281,18 @@ export function LiveView({ onBack }) {
         stopTimer();
         s.editingTid = null;
         s.editingFill = null;
-        if (s.sessionId) {
-            const sess = await Store.getSession(s.sessionId);
-            await Store.closeSession(s.sessionId, !!(sess && sess.complete));
-            say(`session closed${sess && !sess.complete ? " (incomplete)" : ""}`, "ok");
+        const id = s.sessionId;
+        if (id) {
+            const sess = await Store.getSession(id);
+            const closed = await Store.closeSession(id, !!sess?.complete);
+            if (!closed) {
+                say("could not close session.", "bad");
+                startTimer(my);
+                rerender();
+                return;
+            }
+            say(`session closed${closed.complete ? "" : " (incomplete)"}`, "ok");
+            record(id, "session_closed", {});
             s.sessionId = null;
         }
         s.pcs = [];
@@ -256,24 +302,27 @@ export function LiveView({ onBack }) {
     }
     async function reopenSession(id) {
         const s = st.current;
-        const sess = await Store.getSession(id);
-        if (!sess || sess.status === "open")
+        if (s.sessionId)
             return;
-        stopTimer();
-        if (s.sessionId && s.sessionId !== id)
-            await closeCurrent();
-        const my = ++s.seq;
-        await Store.patchSession(id, { status: "open", closed_at: null });
-        s.sessionId = id;
-        s.pcs = sess.pcs || [];
-        for (const p of s.pcs) {
-            p.alive = 0;
-            p.complete = 0;
+        const reopened = await Store.patchSession(id, { status: "open", closed_at: null }, "closed");
+        if (!reopened) {
+            if (s.sessionId)
+                return;
+            say("could not resume session.", "bad");
+            rerender();
+            return;
         }
+        const my = ++s.seq;
+        s.sessionId = id;
+        s.pcs = reopened.pcs || [];
         s.status = "draining...";
-        await reload();
         say(`session ${id} resumed`, "ok");
-        await drain(my);
+        const saved = await Store.reconcileSessionFailures(reopened);
+        if (!saved)
+            say("could not save PC activity state.", "bad");
+        record(id, "session_resumed", {});
+        await reload();
+        await pollOnce(my);
         if (my !== s.seq)
             return;
         startTimer(my);
@@ -282,7 +331,7 @@ export function LiveView({ onBack }) {
     async function deleteSession(id) {
         const ok = await Store.deleteSession(id);
         const s = st.current;
-        say(ok ? "session deleted" : "open session cannot be deleted", ok ? "ok" : "bad");
+        say(ok ? "session deleted" : "could not delete session.", ok ? "ok" : "bad");
         s.pendingDelete = null;
         await reload();
     }
@@ -327,24 +376,27 @@ export function LiveView({ onBack }) {
             await openSession(picks);
         }
         else if (s.sessionId) {
+            const id = s.sessionId;
             for (const c of picks) {
-                const sess = await Store.addPc(s.sessionId, c);
+                const sess = await Store.addPc(id, c);
                 if (!sess) {
-                    say("pc already in session.", "bad");
+                    say("could not add PC to session.", "bad");
                     continue;
                 }
+                const pc = sess.pcs[sess.pcs.length - 1];
+                s.pcs.push(pc);
                 Comps.touch(c.id);
-                say(`+${c.name}`, "ok");
+                say(`+${pc.name}`, "ok");
+                record(id, "pc_added", { pc_id: pc.comp_id, pc_name: pc.name });
             }
-            await reload();
-            if (s.sessionId)
-                await drain(s.seq);
+            await pollOnce(s.seq);
             rerender();
         }
     }
     async function saveEdit() {
         const s = st.current;
-        if (!s.sessionId)
+        const id = s.sessionId;
+        if (!id)
             return;
         const ct = cleanNum(s.editT);
         const cn = cleanNum(s.editN);
@@ -353,27 +405,36 @@ export function LiveView({ onBack }) {
             rerender();
             return;
         }
-        const key = s.editingFill || s.editingTid;
-        if (!key)
-            return;
         if (s.editingFill) {
-            const fn = parseInt(s.editingFill.split("|").pop() || "", 10);
-            const f = await Store.upsertFill(s.sessionId, "", "", fn, ct, cn);
+            const key = s.editingFill;
+            const fn = parseInt(key.split("|").pop() || "", 10);
+            const before = (await Store.getFills(id))[key];
+            const f = await Store.upsertFill(id, "", "", fn, ct, cn);
             if (!f) {
                 say("fill is not valid.", "bad");
                 rerender();
                 return;
             }
             say("fill saved.", "ok");
+            const target = { pc_id: "", day: f.day, sequence: f.n };
+            if (before)
+                record(id, "fill_edited", { ...target, before: Store.amounts(before), after: Store.amounts(f) });
+            else
+                record(id, "fill_created", { ...target, ...Store.amounts(f) });
         }
-        else {
-            const ok = await Store.patchTx(s.sessionId, s.editingTid, ct, cn);
-            if (!ok) {
+        else if (s.editingTid) {
+            const key = s.editingTid;
+            const edit = await Store.patchTx(id, key, ct, cn);
+            if (!edit) {
                 say("edit failed.", "bad");
                 rerender();
                 return;
             }
             say("edit saved.", "ok");
+            record(id, "transaction_edited", {
+                pc_id: Store.splitTid(key).comp_id, server_id: edit.after.server_id,
+                before: edit.before, after: Store.amounts(edit.after),
+            });
         }
         s.editingTid = null;
         s.editingFill = null;
@@ -381,36 +442,42 @@ export function LiveView({ onBack }) {
     }
     async function retryNow() {
         const s = st.current;
-        if (!s.sessionId)
+        if (!s.sessionId || s.polling === s.seq)
             return;
         const my = s.seq;
         s.status = "retrying...";
         rerender();
-        await drain(my);
+        await pollOnce(my);
         rerender();
     }
     useEffect(() => {
+        const s = st.current;
+        const my = ++s.seq;
         void (async () => {
-            const ss = await Store.listSessions(10);
-            const open = ss.find((x) => x.status === "open");
-            const s = st.current;
+            const open = await Store.openSessionOf();
+            if (my !== s.seq)
+                return;
             if (open) {
+                const saved = await Store.reconcileSessionFailures(open);
+                if (my !== s.seq)
+                    return;
                 s.sessionId = open.id;
                 s.pcs = open.pcs || [];
-                for (const p of s.pcs) {
-                    p.alive = 0;
-                    p.complete = 0;
-                }
-                const my = ++s.seq;
-                s.status = "PARTIAL";
+                if (!saved)
+                    say("could not save PC activity state.", "bad");
                 await reload();
-                startTimer(my);
+                await pollOnce(my);
+                if (my === s.seq)
+                    startTimer(my);
             }
             else {
                 await reload();
             }
         })();
-        return () => stopTimer();
+        return () => {
+            ++s.seq;
+            stopTimer();
+        };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
     const s = st.current;
@@ -418,14 +485,29 @@ export function LiveView({ onBack }) {
     const innerWidth = Math.max(10, width - 4);
     const kpiRows = 2;
     const listLines = Math.max(1, dims.height - 10 - 2 * kpiRows);
-    const cursor = Math.min(Math.max(0, s.cursor), Math.max(0, s.items.length - 1));
+    const cursor = clampIndex(s.cursor, s.items.length);
     const start = Math.max(0, Math.min(cursor - Math.floor(listLines / 2), s.items.length - listLines));
     const visible = s.items.slice(start, start + listLines);
-    const histCursor = Math.min(s.histCursor, Math.max(0, s.history.length - 1));
+    const histCursor = clampIndex(s.histCursor, s.history.length);
+    const histLines = Math.max(1, dims.height - 8);
+    const histStart = Math.max(0, Math.min(histCursor - Math.floor(histLines / 2), s.history.length - histLines));
     useKeyboard((key) => {
         if (key.eventType === "release")
             return;
         const sx = st.current;
+        if (sx.log) {
+            if (key.name === "escape" || key.name === "h") {
+                sx.log = null;
+                rerender();
+            }
+            else if (key.name === "j" || key.name === "k") {
+                key.preventDefault(); // The focused scrollbox also binds j/k.
+                const next = sx.log.cursor + (key.name === "j" ? 1 : -1);
+                sx.log.cursor = clampIndex(next, sx.log.events.length);
+                rerender();
+            }
+            return;
+        }
         if (sx.editingTid !== null || sx.editingFill !== null) {
             if (key.name === "escape") {
                 sx.editingTid = null;
@@ -498,16 +580,20 @@ export function LiveView({ onBack }) {
             return;
         }
         if (sx.sessionId) {
+            const selected = clampIndex(sx.cursor, sx.items.length);
             switch (key.name) {
                 case "up":
                 case "k":
-                    sx.cursor = Math.max(0, cursor - 1);
+                    sx.cursor = clampIndex(selected - 1, sx.items.length);
                     rerender();
                     break;
                 case "down":
                 case "j":
-                    sx.cursor = Math.min(Math.max(0, s.items.length - 1), cursor + 1);
+                    sx.cursor = clampIndex(selected + 1, sx.items.length);
                     rerender();
+                    break;
+                case "l":
+                    showLog(sx.sessionId);
                     break;
                 case "x":
                     void closeCurrent();
@@ -519,7 +605,7 @@ export function LiveView({ onBack }) {
                     void retryNow();
                     break;
                 case "e": {
-                    const it = s.items[cursor];
+                    const it = sx.items[selected];
                     if (!it)
                         break;
                     if (it.t === "hilang") {
@@ -555,22 +641,29 @@ export function LiveView({ onBack }) {
             }
             return;
         }
+        const selected = clampIndex(sx.histCursor, sx.history.length);
         switch (key.name) {
             case "up":
             case "k":
-                sx.histCursor = Math.max(0, histCursor - 1);
+                sx.histCursor = clampIndex(selected - 1, sx.history.length);
                 rerender();
                 break;
             case "down":
             case "j":
-                sx.histCursor = Math.min(Math.max(0, sx.history.length - 1), histCursor + 1);
+                sx.histCursor = clampIndex(selected + 1, sx.history.length);
                 rerender();
                 break;
             case "o":
                 openPicker("open");
                 break;
+            case "l": {
+                const sess = sx.history[selected];
+                if (sess)
+                    showLog(sess.id);
+                break;
+            }
             case "return": {
-                const sess = sx.history[histCursor];
+                const sess = sx.history[selected];
                 if (sess && sess.status !== "open")
                     void reopenSession(sess.id);
                 else if (sess)
@@ -580,7 +673,7 @@ export function LiveView({ onBack }) {
             }
             case "d": {
                 key.preventDefault();
-                const sess = sx.history[histCursor];
+                const sess = sx.history[selected];
                 if (!sess || sess.status === "open")
                     break;
                 if (sx.pendingDelete === sess.id)
@@ -598,13 +691,23 @@ export function LiveView({ onBack }) {
                 break;
         }
     });
+    if (s.log) {
+        const log = s.log;
+        const selected = log.events[log.cursor];
+        const lines = Math.max(1, Math.min(6, Math.floor((dims.height - 5) / 3)));
+        const first = Math.max(0, Math.min(log.cursor - Math.floor(lines / 2), log.events.length - lines));
+        return (_jsxs("box", { flexGrow: 1, minHeight: 0, flexDirection: "column", children: [_jsx("text", { flexShrink: 0, fg: T.text, attributes: TextAttributes.BOLD, children: clip(`activity log · ${log.id}`, width) }), log.warning ? _jsx("text", { flexShrink: 0, fg: T.warn, children: clip("warning: some activity could not be read", width) }) : null, selected ? (_jsxs(_Fragment, { children: [log.events.slice(first, first + lines).map((entry, i) => {
+                            const on = first + i === log.cursor;
+                            return (_jsx("text", { flexShrink: 0, fg: on ? T.accent : T.dim, attributes: on ? TextAttributes.BOLD : undefined, children: clip(`${on ? ">" : " "} ${entry.event}  ${entry.at}`, width) }, first + i));
+                        }), _jsx("text", { flexShrink: 0, fg: T.faint, children: selected.at }), _jsx("scrollbox", { flexBasis: 0, flexGrow: 1, flexShrink: 1, minHeight: 0, width: "100%", focused: true, children: _jsx("text", { fg: T.text, wrapMode: "char", children: JSON.stringify(selected.details, null, 2) }) }, log.cursor)] })) : (_jsx("box", { flexGrow: 1, children: _jsx("text", { fg: T.faint, children: log.warning ? "no readable activity" : "no activity recorded" }) })), s.msg.t === LOG_SAVE_WARNING ? _jsx(Msg, { text: clip(s.msg.t, width), tone: s.msg.tone }) : null, _jsx("text", { flexShrink: 0, fg: T.faint, children: clip("j/k event · ↑/↓ PgUp/PgDn scroll · Esc/h back", width) })] }));
+    }
     if (s.picker) {
         const p = s.picker;
         return (_jsxs("box", { flexDirection: "column", flexGrow: 1, children: [_jsx("text", { fg: T.text, attributes: TextAttributes.BOLD, children: p.mode === "open" ? "select computers — online only" : "add pc — online only" }), _jsx("box", { flexGrow: 1, flexDirection: "column", paddingTop: 1, children: p.list === null ? (_jsx("text", { fg: T.dim, children: "checking PCs..." })) : !p.list.length ? (_jsx("text", { fg: T.dim, children: "no PCs online. check wifi or add one in PCs (3)." })) : (p.list.map((c, i) => (_jsxs("box", { flexDirection: "row", children: [_jsx("text", { fg: i === p.cursor ? T.accent : T.faint, children: i === p.cursor ? ">" : " " }), _jsx("text", { fg: i === p.cursor ? T.text : T.dim, children: " " + clip(`${p.mode === "open" ? `[${p.sel[c.id] ? "x" : " "}] ` : ""}${c.name}  ${c.base}`, width - 2) })] }, c.id)))) }), _jsx("text", { fg: T.faint, children: clip(p.mode === "open" ? "space toggle · enter start · esc back" : "enter add · esc back", width) })] }));
     }
     if (!s.sessionId) {
-        return (_jsxs("box", { flexDirection: "column", flexGrow: 1, children: [_jsxs("box", { flexDirection: "row", justifyContent: "space-between", children: [_jsx("text", { fg: T.text, attributes: TextAttributes.BOLD, children: "session history" }), _jsx("text", { fg: T.faint, children: "o new session" })] }), _jsx("box", { flexGrow: 1, flexDirection: "column", paddingTop: 1, children: s.history.length ? (s.history.map((h, i) => {
-                        const on = i === histCursor;
+        return (_jsxs("box", { flexDirection: "column", flexGrow: 1, children: [_jsxs("box", { flexDirection: "row", justifyContent: "space-between", children: [_jsx("text", { fg: T.text, attributes: TextAttributes.BOLD, children: "session history" }), _jsx("text", { fg: T.faint, children: "o new session" })] }), _jsx("box", { flexGrow: 1, flexDirection: "column", paddingTop: 1, children: s.history.length ? (s.history.slice(histStart, histStart + histLines).map((h, i) => {
+                        const on = histStart + i === histCursor;
                         const spec = [
                             { key: "state", min: 8, text: h.status === "open" ? "[open]" : "[closed]" },
                             { key: "when", min: 16, text: String(h.started_at || "").replace("T", " ").slice(0, 16) },
@@ -613,7 +716,7 @@ export function LiveView({ onBack }) {
                             { key: "flag", min: 0, text: h.complete ? "" : "incomplete" },
                         ];
                         return _jsx(Row, { on: on, bad: !h.complete, width: width, spec: spec }, h.id);
-                    })) : (_jsx("text", { fg: T.faint, children: "history is empty \u2014 press o to open a session." })) }), _jsx(Msg, { text: s.msg.t, tone: s.msg.tone }), _jsx("text", { fg: T.faint, children: clip("j/k move · enter resume · d delete (2x) · o new · esc back", width) })] }));
+                    })) : (_jsx("text", { fg: T.faint, children: "history is empty \u2014 press o to open a session." })) }), _jsx(Msg, { text: s.msg.t, tone: s.msg.tone }), _jsx("text", { fg: T.faint, children: clip("l log · j/k move · enter resume · d delete (2x) · o new", width) })] }));
     }
     const kpis = [
         { label: "tx", value: String(s.totals.count) },

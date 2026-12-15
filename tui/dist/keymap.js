@@ -30,10 +30,10 @@ export const ROOT_HINTS = [
 ];
 export const VIEW_HINTS = {
     live: [
-        ["enter", "open"],
+        ["enter", "resume"],
+        ["l", "log"],
         ["e", "edit"],
         ["esc", "back"],
-        ["?", "help"],
     ],
     print: [
         ["m", "meta"],
@@ -58,7 +58,8 @@ export const VIEW_HINTS = {
 export const HELP = [
     ["nav", "enter / l open · esc / h back · up/down or j/k move"],
     ["jump", "1/s live · 2/p print · 3/c computers · 4/d reports"],
-    ["live", "enter session · e edit row · a add pc · r retry · d delete · x close"],
+    ["live", "l log · enter resume · e edit · a add pc · r retry · d delete · x close"],
+    ["log", "j/k select event · ↑/↓ PgUp/PgDn scroll · esc/h back"],
     ["print", "m meta · p preview · k send · v 58/80 · e expense · b clear"],
     ["comp", "j/k select · enter/r refresh · a/e/d add/edit/delete · w/m watcher · l log · x wipe"],
     ["scan", "add/edit pc: tab to scan qr, enter countdown 3s, aim at the QR code - needs termux-api + zbar"],

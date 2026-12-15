@@ -39,16 +39,22 @@ function mapErr(status: number, bodyErr: unknown, isTimeout: boolean): string {
   return String(bodyErr || "PC rejected (HTTP " + status + ")");
 }
 
-async function get(url: string, ms?: number): Promise<LanResult> {
+type GetFailure = { ok: false; status: number | null; category: "http" | "timeout" | "connection"; error: string };
+
+async function get(url: string, ms?: number): Promise<{ ok: true; data: unknown } | GetFailure> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), toInt(ms) > 0 ? toInt(ms) : TIMEOUT_MS);
   try {
     const res = await fetch(url, { signal: ctrl.signal });
-    if (!res.ok) return { ok: false, error: "HTTP " + res.status };
+    if (!res.ok) return { ok: false, status: res.status, category: "http", error: "HTTP " + res.status };
     return { ok: true, data: await res.json() };
-  } catch (e) {
-    const err = e as Error;
-    return { ok: false, error: err && err.name === "AbortError" ? "timeout" : String((err && err.message) || err) };
+  } catch (err) {
+    const e = err as { name?: string; code?: string; cause?: { code?: string } } | null;
+    const code = e?.cause?.code ?? e?.code;
+    if (ctrl.signal.aborted || e?.name === "TimeoutError" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") {
+      return { ok: false, status: null, category: "timeout", error: "timeout" };
+    }
+    return { ok: false, status: null, category: "connection", error: "connection failed" };
   } finally {
     clearTimeout(t);
   }
@@ -76,10 +82,12 @@ function normRow(r: Record<string, unknown> | null): LanTxRow {
   };
 }
 
-export async function fetchTx(baseUrl: string, since: unknown, limit?: number): Promise<{ ok: boolean; error?: string; rows: LanTxRow[] }> {
+export async function fetchTx(baseUrl: string, since: unknown, limit?: number): Promise<
+  ({ ok: true } | GetFailure) & { rows: LanTxRow[] }
+> {
   const lim = limit || 50;
   const r = await get(base(baseUrl) + "/api/transactions?since=" + encodeURIComponent(toInt(since)) + "&limit=" + encodeURIComponent(lim));
-  if (!r.ok) return { ok: false, error: r.error, rows: [] };
+  if (!r.ok) return { ...r, rows: [] };
   const d = r.data as unknown[] | { rows?: unknown[] } | null;
   const arr = Array.isArray(d) ? d : d && Array.isArray((d as { rows?: unknown[] }).rows) ? (d as { rows: unknown[] }).rows : [];
   return { ok: true, rows: arr.map((x) => normRow(x as Record<string, unknown>)) };

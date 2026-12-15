@@ -52,8 +52,10 @@ def _get(url):
                 "error": map_err(exc.code, _read_error(exc), False),
                 "status": exc.code}
     except Exception as exc:
-        timeout = isinstance(exc, TimeoutError) or "timed out" in str(exc)
-        return {"ok": False, "error": map_err(0, None, timeout), "status": 0}
+        timeout = isinstance(exc, TimeoutError) or isinstance(
+            getattr(exc, "reason", None), TimeoutError)
+        return {"ok": False, "error": map_err(0, None, timeout), "status": 0,
+                "category": "timeout" if timeout else "connection"}
 
 
 def _post(url, obj):
@@ -87,7 +89,7 @@ def health(base_url):
         return r
     data = r["data"] or {}
     if data.get("ok") is False:
-        return {"ok": False, "error": "PC reports unhealthy"}
+        return {"ok": False, "error": "PC reports unhealthy", "category": "unhealthy"}
     return {"ok": True, "raw": data}
 
 

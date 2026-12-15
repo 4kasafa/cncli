@@ -9,6 +9,7 @@ import datetime
 import json
 import os
 import sqlite3
+import sys
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions(
@@ -24,6 +25,10 @@ CREATE TABLE IF NOT EXISTS fills(
   session_id TEXT, day TEXT, n INTEGER,
   tunai INTEGER, nontunai INTEGER, total INTEGER, kategori TEXT,
   PRIMARY KEY(session_id, day, n));
+CREATE TABLE IF NOT EXISTS session_log(
+  id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+  at TEXT NOT NULL, event TEXT NOT NULL, details TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS session_log_latest ON session_log(session_id, id DESC);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS setoran_cache(email TEXT PRIMARY KEY,
   payload TEXT, fetched_at TEXT);
@@ -52,6 +57,39 @@ def open_db(path=None):
     return conn
 
 
+def append_session_event(conn, session_id, event, details):
+    at = datetime.datetime.now(datetime.timezone.utc).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
+    try:
+        with conn:
+            cur = conn.execute(
+                "INSERT INTO session_log(session_id, at, event, details) "
+                "SELECT id, ?, ?, ? FROM sessions WHERE id=?",
+                (at, event, json.dumps(details), session_id))
+        if cur.rowcount:
+            return True
+    except (sqlite3.Error, TypeError, ValueError):
+        pass
+    print("warning: activity log could not be saved", file=sys.stderr)
+    return False
+
+
+def list_session_events(conn, session_id):
+    rows = conn.execute(
+        "SELECT session_id, at, event, details FROM session_log "
+        "WHERE session_id=? ORDER BY id DESC", (session_id,))
+    return [{**row, "details": json.loads(row["details"])} for row in rows]
+
+
+def latest_session_pc_event(conn, session_id, pc_id):
+    rows = conn.execute(
+        "SELECT event, details FROM session_log WHERE session_id=? "
+        "AND event IN ('pc_failed', 'pc_recovered') ORDER BY id DESC", (session_id,))
+    for row in rows:
+        if json.loads(row["details"]).get("pc_id") == pc_id:
+            return row["event"]
+
+
 def _today():
     return datetime.date.today().isoformat()
 
@@ -70,20 +108,21 @@ def _to_int(v):
 
 def create_session(conn, base_url):
     day = _today()
-    n = conn.execute(
-        "SELECT COUNT(*) FROM sessions WHERE id LIKE ?", (day + "_%",)
-    ).fetchone()[0] + 1
-    sid = "%s_%d" % (day, n)
-    conn.execute(
-        "INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?)",
-        (sid, base_url or "", _now(), None, "open", 1, 0, 0),
-    )
-    conn.execute(
-        "DELETE FROM sessions WHERE id NOT IN "
-        "(SELECT id FROM sessions ORDER BY started_at DESC LIMIT ?)",
-        (MAX_SESSIONS,),
-    )
-    conn.commit()
+    with conn:
+        n = conn.execute(
+            "SELECT COALESCE(MAX(CAST(SUBSTR(id, 12) AS INTEGER)), 0) "
+            "FROM sessions WHERE id GLOB ?", (day + "_[0-9]*",)
+        ).fetchone()[0] + 1
+        sid = "%s_%d" % (day, n)
+        conn.execute(
+            "INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?)",
+            (sid, base_url or "", _now(), None, "open", 1, 0, 0),
+        )
+        expired = conn.execute(
+            "SELECT id FROM sessions ORDER BY started_at DESC, rowid DESC "
+            "LIMIT -1 OFFSET ?", (MAX_SESSIONS,)).fetchall()
+        for row in expired:
+            _delete_session_rows(conn, row["id"])
     return get_session(conn, sid)
 
 
@@ -94,7 +133,7 @@ def get_session(conn, sid):
 
 def list_sessions(conn, limit=20):
     return conn.execute(
-        "SELECT * FROM sessions ORDER BY started_at DESC LIMIT ?",
+        "SELECT * FROM sessions ORDER BY started_at DESC, rowid DESC LIMIT ?",
         (limit,)).fetchall()
 
 
@@ -113,20 +152,32 @@ def patch_session(conn, sid, patch):
     return get_session(conn, sid)
 
 
+def resume_session(conn, sid):
+    with conn:
+        return conn.execute(
+            "UPDATE sessions SET status='open', closed_at=NULL "
+            "WHERE id=? AND status='closed'", (sid,)).rowcount == 1
+
+
 def close_session(conn, sid, complete):
     return patch_session(conn, sid, {
         "status": "closed", "closed_at": _now(),
         "complete": 1 if complete else 0})
+
+def _delete_session_rows(conn, sid):
+    conn.execute("DELETE FROM tx WHERE session_id=?", (sid,))
+    conn.execute("DELETE FROM fills WHERE session_id=?", (sid,))
+    conn.execute("DELETE FROM session_log WHERE session_id=?", (sid,))
+    conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+
 
 
 def delete_session(conn, sid):
     s = get_session(conn, sid)
     if s is None or s["status"] == "open":
         return False
-    conn.execute("DELETE FROM tx WHERE session_id=?", (sid,))
-    conn.execute("DELETE FROM fills WHERE session_id=?", (sid,))
-    conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
-    conn.commit()
+    with conn:
+        _delete_session_rows(conn, sid)
     return True
 
 
@@ -153,9 +204,9 @@ def upsert_tx(conn, session_id, rows):
         "SELECT no_transaksi FROM tx WHERE session_id=? "
         "AND no_transaksi<>''", (session_id,))}
     fills = get_fills(conn, session_id)
-    added, ids, max_id = 0, [], get_last_seen(conn, session_id)
-    for src in rows or []:
-        r = dict(src or {})
+    ids, inserted_indexes, max_id = [], [], get_last_seen(conn, session_id)
+    for index, src in enumerate(rows or []):
+        r = src or {}
         sid = _to_int(r.get("server_id"))
         max_id = max(max_id, sid)
         if sid in seen_id:
@@ -175,8 +226,8 @@ def upsert_tx(conn, session_id, rows):
              _to_int(r.get("nontunai")), str(r.get("bank") or ""),
              str(r.get("kategori") or ""),
              str(r.get("created_at") or "")))
-        added += 1
         ids.append(sid)
+        inserted_indexes.append(index)
     conn.execute(
         "DELETE FROM tx WHERE session_id=? AND server_id NOT IN "
         "(SELECT server_id FROM tx WHERE session_id=? "
@@ -186,13 +237,20 @@ def upsert_tx(conn, session_id, rows):
         "SELECT COUNT(*) FROM tx WHERE session_id=?",
         (session_id,)).fetchone()[0]
     patch_session(conn, session_id, {"last_seen": max_id, "count": count})
-    return {"added": added, "last_seen": max_id, "ids": ids}
+    return {"added": len(ids), "last_seen": max_id, "ids": ids,
+            "inserted_indexes": inserted_indexes}
 
 
 def list_tx(conn, session_id):
     return conn.execute(
         "SELECT * FROM tx WHERE session_id=? ORDER BY server_id DESC",
         (session_id,)).fetchall()
+
+
+def get_tx(conn, session_id, server_id):
+    return conn.execute(
+        "SELECT * FROM tx WHERE session_id=? AND server_id=?",
+        (session_id, _to_int(server_id))).fetchone()
 
 
 def _kategori(t, nt, fallback=""):
@@ -209,9 +267,7 @@ def patch_tx(conn, session_id, server_id, tunai, nontunai):
     t, nt = _to_int(tunai), _to_int(nontunai)
     if t < 0 or nt < 0:
         return None
-    cur = conn.execute(
-        "SELECT * FROM tx WHERE session_id=? AND server_id=?",
-        (session_id, _to_int(server_id))).fetchone()
+    cur = get_tx(conn, session_id, server_id)
     if cur is None:
         return None
     conn.execute(
@@ -220,14 +276,18 @@ def patch_tx(conn, session_id, server_id, tunai, nontunai):
         (t, nt, t + nt, _kategori(t, nt, cur["kategori"]),
          session_id, _to_int(server_id)))
     conn.commit()
-    return conn.execute(
-        "SELECT * FROM tx WHERE session_id=? AND server_id=?",
-        (session_id, _to_int(server_id))).fetchone()
+    return get_tx(conn, session_id, server_id)
 
 
 def get_fills(conn, session_id):
     return {"%s|%s" % (r["day"], r["n"]): r for r in conn.execute(
         "SELECT * FROM fills WHERE session_id=?", (session_id,))}
+
+
+def get_fill(conn, session_id, day, n):
+    return conn.execute(
+        "SELECT * FROM fills WHERE session_id=? AND day=? AND n=?",
+        (session_id, day, n)).fetchone()
 
 
 def upsert_fill(conn, session_id, day, n, tunai, nontunai):
@@ -242,9 +302,7 @@ def upsert_fill(conn, session_id, day, n, tunai, nontunai):
         "INSERT OR REPLACE INTO fills VALUES(?,?,?,?,?,?,?)",
         (session_id, day, n, t, nt, t + nt, _kategori(t, nt, "")))
     conn.commit()
-    return conn.execute(
-        "SELECT * FROM fills WHERE session_id=? AND day=? AND n=?",
-        (session_id, day, n)).fetchone()
+    return get_fill(conn, session_id, day, n)
 
 
 def set_meta(conn, k, v):
@@ -307,7 +365,7 @@ def load_setoran_cache(conn, email):
 def _open_session(conn):
     return conn.execute(
         "SELECT * FROM sessions WHERE status='open' "
-        "ORDER BY started_at DESC LIMIT 1").fetchone()
+        "ORDER BY started_at DESC, rowid DESC LIMIT 1").fetchone()
 
 
 def session_totals(conn=None, session_id=None):
